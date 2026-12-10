@@ -153,7 +153,8 @@ func ArticleUpdate(c *gin.Context) {
 	finalSlug := slug
 	newSlugBase := ""
 	if title, ok := updates["title"]; ok {
-		if base := makeSlug(title.(string)); base != articleModel.Slug {
+		if title.(string) != articleModel.Title {
+			base := makeSlug(title.(string))
 			newSlugBase = base
 			finalSlug = makeUniqueSlug(base)
 			updates["slug"] = finalSlug

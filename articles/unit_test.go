@@ -1752,6 +1752,128 @@ func TestArticleUpdateDescriptionAndCollidingTitle(t *testing.T) {
 	asserts.Contains(w.Body.String(), `"description":"new description"`)
 }
 
+// deleteArticlesWithSlugs removes leftover rows so the literal slugs a test expects are free.
+func deleteArticlesWithSlugs(slugs ...string) {
+	test_db.Unscoped().Where("slug IN ?", slugs).Delete(&ArticleModel{})
+}
+
+// postArticleWithTitle creates an article and returns the response status and slug.
+func postArticleWithTitle(r *gin.Engine, userID uint, title string) (int, string) {
+	body := fmt.Sprintf(`{"article":{"title":"%s","description":"d","body":"b"}}`, title)
+	req, _ := http.NewRequest("POST", "/api/articles", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	common.HeaderTokenMock(req, userID)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	var resp struct {
+		Article struct {
+			Slug string `json:"slug"`
+		} `json:"article"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	return w.Code, resp.Article.Slug
+}
+
+// putArticleBody sends a PUT to the article at slug with the given JSON body.
+func putArticleBody(r *gin.Engine, userID uint, slug, body string) *httptest.ResponseRecorder {
+	req, _ := http.NewRequest("PUT", "/api/articles/"+slug, bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	common.HeaderTokenMock(req, userID)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	return w
+}
+
+func TestArticleUpdateKeepsSlugForUnchangedTitle(t *testing.T) {
+	asserts := assert.New(t)
+
+	r := setupRouter()
+	user := createTestUser()
+	deleteArticlesWithSlugs("probe-title", "probe-title-2", "probe-title-3")
+
+	status, slug := postArticleWithTitle(r, user.ID, "Probe Title")
+	asserts.Equal(http.StatusCreated, status, "first article should be created")
+	asserts.Equal("probe-title", slug, "first article should get the plain slug")
+
+	status, slug = postArticleWithTitle(r, user.ID, "Probe Title")
+	asserts.Equal(http.StatusCreated, status, "same-title article should be created")
+	asserts.Equal("probe-title-2", slug, "second article should get a numbered slug")
+
+	w := putArticleBody(r, user.ID, "probe-title-2", `{"article":{"title":"Probe Title","description":"new2"}}`)
+	asserts.Equal(http.StatusOK, w.Code, "same-title update should succeed")
+	asserts.Contains(w.Body.String(), `"slug":"probe-title-2"`)
+	asserts.Contains(w.Body.String(), `"description":"new2"`)
+	asserts.NotContains(w.Body.String(), `"slug":"probe-title-3"`)
+}
+
+func TestArticleUpdateRepeatedUnchangedTitleKeepsAddress(t *testing.T) {
+	asserts := assert.New(t)
+
+	r := setupRouter()
+	user := createTestUser()
+	deleteArticlesWithSlugs("probe-title", "probe-title-2", "probe-title-3")
+
+	status, slug := postArticleWithTitle(r, user.ID, "Probe Title")
+	asserts.Equal(http.StatusCreated, status, "first article should be created")
+	asserts.Equal("probe-title", slug, "first article should get the plain slug")
+
+	status, slug = postArticleWithTitle(r, user.ID, "Probe Title")
+	asserts.Equal(http.StatusCreated, status, "same-title article should be created")
+	asserts.Equal("probe-title-2", slug, "second article should get a numbered slug")
+
+	for i := 0; i < 3; i++ {
+		w := putArticleBody(r, user.ID, "probe-title-2", `{"article":{"title":"Probe Title","description":"new2"}}`)
+		asserts.Equal(http.StatusOK, w.Code, "repeated same-title update should succeed")
+		asserts.Contains(w.Body.String(), `"slug":"probe-title-2"`, "repeated update should keep the slug")
+	}
+
+	req, _ := http.NewRequest("GET", "/api/articles/probe-title-2", nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	asserts.Equal(http.StatusOK, w.Code, "original address should still return the article")
+	asserts.Contains(w.Body.String(), `"slug":"probe-title-2"`)
+}
+
+func TestArticleUpdateChangedTitleGetsNewSlug(t *testing.T) {
+	asserts := assert.New(t)
+
+	r := setupRouter()
+	user := createTestUser()
+	deleteArticlesWithSlugs("probe-title", "probe-title-2", "brand-new-title")
+
+	status, slug := postArticleWithTitle(r, user.ID, "Probe Title")
+	asserts.Equal(http.StatusCreated, status, "first article should be created")
+	asserts.Equal("probe-title", slug, "first article should get the plain slug")
+
+	status, slug = postArticleWithTitle(r, user.ID, "Probe Title")
+	asserts.Equal(http.StatusCreated, status, "same-title article should be created")
+	asserts.Equal("probe-title-2", slug, "second article should get a numbered slug")
+
+	w := putArticleBody(r, user.ID, "probe-title-2", `{"article":{"title":"Brand New Title"}}`)
+	asserts.Equal(http.StatusOK, w.Code, "changed-title update should succeed")
+	asserts.Contains(w.Body.String(), `"slug":"brand-new-title"`)
+}
+
+func TestArticleUpdateChangedTitleCollidingSlugGetsSuffix(t *testing.T) {
+	asserts := assert.New(t)
+
+	r := setupRouter()
+	user := createTestUser()
+	deleteArticlesWithSlugs("collide-base", "collide-base-2", "other-title")
+
+	status, slug := postArticleWithTitle(r, user.ID, "Collide Base")
+	asserts.Equal(http.StatusCreated, status, "first article should be created")
+	asserts.Equal("collide-base", slug, "first article should get the plain slug")
+
+	status, slug = postArticleWithTitle(r, user.ID, "Other Title")
+	asserts.Equal(http.StatusCreated, status, "second article should be created")
+	asserts.Equal("other-title", slug, "second article should get the plain slug")
+
+	w := putArticleBody(r, user.ID, "other-title", `{"article":{"title":"Collide Base"}}`)
+	asserts.Equal(http.StatusOK, w.Code, "colliding-title update should succeed")
+	asserts.Contains(w.Body.String(), `"slug":"collide-base-2"`)
+}
+
 func TestArticleListFiltersByUserWithoutArticles(t *testing.T) {
 	asserts := assert.New(t)
 
