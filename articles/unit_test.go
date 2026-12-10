@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gothinkster/golang-gin-realworld-example-app/common"
@@ -1928,6 +1929,231 @@ func TestArticleCreateSlugRaceRetries(t *testing.T) {
 	asserts.True(raced, "the simulated concurrent insert should have run")
 	asserts.Equal(http.StatusCreated, w.Code, "creation should succeed after the retry")
 	asserts.Contains(w.Body.String(), `"slug":"`+slug)
+}
+
+// titleSearchFixture resets the test database and creates the four articles
+// used by the title search cases, in that order, all written by one author.
+func titleSearchFixture(t *testing.T) users.UserModel {
+	t.Helper()
+	resetDBWithMock()
+	author := createTestUser()
+	articleUserModel := GetArticleUserModel(author)
+	titles := []string{"Learning Rust", "rustacean life", "Plain Go", "Save 50% now"}
+	base := time.Now().Add(-time.Hour)
+	for i, title := range titles {
+		article := ArticleModel{
+			Slug:        fmt.Sprintf("title-search-%d-%d", i, common.RandInt()),
+			Title:       title,
+			Description: "Test Description",
+			Body:        "Test Body",
+			Author:      articleUserModel,
+			AuthorID:    articleUserModel.ID,
+		}
+		article.CreatedAt = base.Add(time.Duration(i) * time.Minute)
+		SaveOne(&article)
+	}
+	return author
+}
+
+type titleSearchResponse struct {
+	Articles []struct {
+		Title string `json:"title"`
+	} `json:"articles"`
+	ArticlesCount int `json:"articlesCount"`
+}
+
+// getTitleSearch calls the article list with the given target and returns the status, raw body and parsed body.
+func getTitleSearch(target string) (int, string, titleSearchResponse) {
+	r := setupRouter()
+	req, _ := http.NewRequest("GET", target, nil)
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	var body titleSearchResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	return w.Code, w.Body.String(), body
+}
+
+func titlesInResponse(body titleSearchResponse) []string {
+	titles := []string{}
+	for _, article := range body.Articles {
+		titles = append(titles, article.Title)
+	}
+	return titles
+}
+
+func indexOfTitle(titles []string, title string) int {
+	for i, item := range titles {
+		if item == title {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestArticleListTitleFilter(t *testing.T) {
+	t.Run("[QP-QPGOGIN-2-1] returns only articles whose title contains the text", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		code, _, body := getTitleSearch("/api/articles?title=rust")
+		asserts.Equal(http.StatusOK, code)
+		asserts.ElementsMatch([]string{"Learning Rust", "rustacean life"}, titlesInResponse(body))
+		asserts.Equal(2, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-2] matches the title regardless of letter case", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		_, _, body := getTitleSearch("/api/articles?title=RUST")
+		asserts.ElementsMatch([]string{"Learning Rust", "rustacean life"}, titlesInResponse(body))
+		asserts.Equal(2, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-3] treats a percent sign in the text literally", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		_, _, body := getTitleSearch("/api/articles?title=50%25")
+		asserts.ElementsMatch([]string{"Save 50% now"}, titlesInResponse(body))
+		asserts.Equal(1, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-4] treats an underscore in the text literally, not as a wildcard", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		_, _, body := getTitleSearch("/api/articles?title=a_c")
+		asserts.Empty(titlesInResponse(body))
+		asserts.Equal(0, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-5] treats a backslash in the text literally", func(t *testing.T) {
+		asserts := assert.New(t)
+		author := titleSearchFixture(t)
+		articleUserModel := GetArticleUserModel(author)
+		extra := ArticleModel{
+			Slug:        fmt.Sprintf("title-search-path-%d", common.RandInt()),
+			Title:       "Path a\\b",
+			Description: "Test Description",
+			Body:        "Test Body",
+			Author:      articleUserModel,
+			AuthorID:    articleUserModel.ID,
+		}
+		SaveOne(&extra)
+		_, _, body := getTitleSearch("/api/articles?title=%5C")
+		asserts.ElementsMatch([]string{"Path a\\b"}, titlesInResponse(body))
+		asserts.Equal(1, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-6] a title of only spaces applies no filter", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		_, _, body := getTitleSearch("/api/articles?title=%20")
+		asserts.ElementsMatch([]string{"Learning Rust", "rustacean life", "Plain Go", "Save 50% now"}, titlesInResponse(body))
+		asserts.Equal(4, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-7] ignores leading and trailing spaces in the title", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		_, _, body := getTitleSearch("/api/articles?title=%20rust%20")
+		asserts.ElementsMatch([]string{"Learning Rust", "rustacean life"}, titlesInResponse(body))
+		asserts.Equal(2, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-8] an empty title applies no filter", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		_, _, body := getTitleSearch("/api/articles?title=")
+		asserts.ElementsMatch([]string{"Learning Rust", "rustacean life", "Plain Go", "Save 50% now"}, titlesInResponse(body))
+		asserts.Equal(4, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-9] limit applies to the matches and articlesCount counts all matches", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		_, _, body := getTitleSearch("/api/articles?title=rust&limit=1")
+		asserts.Equal([]string{"rustacean life"}, titlesInResponse(body))
+		asserts.Equal(2, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-10] offset applies to the matches and articlesCount counts all matches", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		_, _, body := getTitleSearch("/api/articles?title=rust&limit=1&offset=1")
+		asserts.Equal([]string{"Learning Rust"}, titlesInResponse(body))
+		asserts.Equal(2, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-11] returns matching articles newest first", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		_, _, body := getTitleSearch("/api/articles?title=rust")
+		titles := titlesInResponse(body)
+		idxNew := indexOfTitle(titles, "rustacean life")
+		idxOld := indexOfTitle(titles, "Learning Rust")
+		asserts.NotEqual(-1, idxNew, "rustacean life should be in the list")
+		asserts.NotEqual(-1, idxOld, "Learning Rust should be in the list")
+		asserts.Less(idxNew, idxOld, "rustacean life should appear before Learning Rust")
+	})
+
+	t.Run("[QP-QPGOGIN-2-12] title narrows a combined author filter to the articles that match both", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		second := createTestUser()
+		_, _, body := getTitleSearch("/api/articles?title=go&author=" + second.Username)
+		asserts.Empty(titlesInResponse(body))
+		asserts.Equal(0, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-13] title and author filter together return the articles matching both", func(t *testing.T) {
+		asserts := assert.New(t)
+		author := titleSearchFixture(t)
+		_, _, body := getTitleSearch("/api/articles?title=go&author=" + author.Username)
+		asserts.ElementsMatch([]string{"Plain Go"}, titlesInResponse(body))
+		asserts.Equal(1, body.ArticlesCount)
+	})
+
+	t.Run("[QP-QPGOGIN-2-14] a title matching nothing returns an empty result with status 200", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		code, raw, _ := getTitleSearch("/api/articles?title=zzz")
+		asserts.Equal(http.StatusOK, code)
+		asserts.JSONEq(`{"articles":[],"articlesCount":0}`, raw)
+	})
+
+	t.Run("[QP-QPGOGIN-2-17] title option works on the trailing-slash route", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		_, _, body := getTitleSearch("/api/articles/?title=rust")
+		asserts.ElementsMatch([]string{"Learning Rust", "rustacean life"}, titlesInResponse(body))
+		asserts.Equal(2, body.ArticlesCount)
+	})
+}
+
+func TestFindManyArticleWithTitle(t *testing.T) {
+	t.Run("[QP-QPGOGIN-2-15] FindManyArticleWithTitle returns the matching articles and their count", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		articles, count, err := FindManyArticleWithTitle("", "", "20", "0", "", "rust")
+		asserts.NoError(err)
+		titles := []string{}
+		for _, article := range articles {
+			titles = append(titles, article.Title)
+		}
+		asserts.ElementsMatch([]string{"Learning Rust", "rustacean life"}, titles)
+		asserts.Equal(2, count)
+	})
+
+	t.Run("[QP-QPGOGIN-2-16] FindManyArticle with no title returns all articles as before", func(t *testing.T) {
+		asserts := assert.New(t)
+		titleSearchFixture(t)
+		articles, count, err := FindManyArticle("", "", "20", "0", "")
+		asserts.NoError(err)
+		titles := []string{}
+		for _, article := range articles {
+			titles = append(titles, article.Title)
+		}
+		asserts.ElementsMatch([]string{"Learning Rust", "rustacean life", "Plain Go", "Save 50% now"}, titles)
+		asserts.Equal(4, count)
+	})
 }
 
 // Same as above for the update path: the callback occupies the regenerated
