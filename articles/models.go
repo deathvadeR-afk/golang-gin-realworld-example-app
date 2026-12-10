@@ -3,6 +3,7 @@ package articles
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/gothinkster/golang-gin-realworld-example-app/common"
 	"github.com/gothinkster/golang-gin-realworld-example-app/users"
@@ -176,6 +177,11 @@ func getAllTags() ([]TagModel, error) {
 }
 
 func FindManyArticle(tag, author, limit, offset, favorited string) ([]ArticleModel, int, error) {
+	return FindManyArticleWithTitle(tag, author, limit, offset, favorited, "")
+}
+
+// FindManyArticleWithTitle is FindManyArticle with an extra literal, case-insensitive title filter.
+func FindManyArticleWithTitle(tag, author, limit, offset, favorited, title string) ([]ArticleModel, int, error) {
 	db := common.GetDB()
 	models := make([]ArticleModel, 0)
 
@@ -188,6 +194,9 @@ func FindManyArticle(tag, author, limit, offset, favorited string) ([]ArticleMod
 	if errLimit != nil {
 		limit_int = 20
 	}
+
+	titleText := strings.TrimSpace(title)
+	likeEscaper := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 	// buildQuery returns a fresh filtered query so it can be used once for the
 	// total count and once for the paginated fetch. The bool is false when the
@@ -224,6 +233,9 @@ func FindManyArticle(tag, author, limit, offset, favorited string) ([]ArticleMod
 			query = query.
 				Joins("JOIN favorite_models ON favorite_models.favorite_id = article_models.id").
 				Where("favorite_models.favorite_by_id = ? AND favorite_models.deleted_at IS NULL", articleUserModel.ID)
+		}
+		if titleText != "" {
+			query = query.Where("LOWER(article_models.title) LIKE LOWER(?) ESCAPE ?", "%"+likeEscaper.Replace(titleText)+"%", `\`)
 		}
 		return query, true
 	}
